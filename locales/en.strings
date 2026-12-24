@@ -103,3 +103,7 @@
 "fight.hint" = "⌘-click the wallpaper to throw a snowball";
 "fight.hint.ctrl" = "Ctrl-click the wallpaper to throw a snowball";
 "fight.hint.snowman" = "Click a snowman to throw a snowball at him";
+"shovel" = "Snow shovel";
+"weather.off" = "No precipitation";
+"dock.tree" = "Christmas tree";
+"dock.players" = "Winter characters";

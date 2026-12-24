@@ -295,7 +295,7 @@ enum Wallpaper {
         let key = [picture.url.path, "\(picture.size)", "\(picture.placement)", "\(picture.modified.timeIntervalSince1970)", "\(picture.bytes)",
                    "\(columnWidth)", "\(version)"].joined(separator: "|")
         let name = SHA256.hash(data: Data(key.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-        return caches.appendingPathComponent("com.mbezruchko.Snowhush/Wallpaper/\(name).json")
+        return caches.appendingPathComponent("local.snowhush.dock/Wallpaper/\(name).json")
     }
 
     /// Keeps the pictures looked at most recently, for a wallpaper that changes on its own every so often.

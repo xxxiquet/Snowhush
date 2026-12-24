@@ -62,8 +62,8 @@ Everything else lives in the menu bar: an Intensity slider for how much falls, O
 ## Building
 
 ```sh
-./build.sh            # build/Snowhush.app, signed ad hoc
-open build/Snowhush.app
+./build.sh            # Test and update /Applications/Snowhush.app in place (see DOCK.md)
+./build.sh --check    # Test and verify a temporary build without installing
 windows/build.sh      # dist/Snowhush-Setup.exe, cross-compiled from macOS
 ```
 

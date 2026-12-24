@@ -95,3 +95,7 @@
 "fight.hint" = "⌘+clique no papel de parede para atirar uma bola de neve";
 "fight.hint.ctrl" = "Ctrl+clique no papel de parede para atirar uma bola de neve";
 "fight.hint.snowman" = "Clique num boneco de neve para lhe atirar uma bola de neve";
+"shovel" = "Pá de neve";
+"weather.off" = "Sem precipitação";
+"dock.tree" = "Árvore de Natal";
+"dock.players" = "Personagens de inverno";

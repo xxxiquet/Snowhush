@@ -101,6 +101,7 @@ struct PileLayer {
     var bottom: Float
     var occluders: [SIMD4<Float>]
     var isDock: Bool
+    var isGround: Bool { origin == .zero && bottom == 0 && !isDock }
     var drift: Float
 }
 
@@ -527,7 +528,104 @@ final class SnowSimulation {
     private let deposition: Float = 1.1
     private let repose: Float = 0.8
     private let rounding: Float = 0.15
-    private let cursorRadius: Float = 10
+    var shoveling = false {
+        didSet { if oldValue != shoveling { resetPointer() } }
+    }
+    private var cursorRadius: Float { shoveling ? 24 : 10 }
+
+    func resetPointer() {
+        cursor = nil
+        cursorVelocity = .zero
+    }
+
+    func advanceHidden(seconds: Double) {
+        guard seconds > 0, !isEmpty else { return }
+        let elapsed = min(seconds, 1)
+        let steps = Int(ceil(elapsed * 24))
+        for _ in 0..<steps {
+            _ = step(dt: Float(elapsed / Double(steps)), cursor: SIMD2(-10_000, -10_000))
+        }
+    }
+
+    var dockSnow: SnowLayer? { layers.first(where: \.isDock) }
+
+    // World coordinates, independent of the visible strip that draws the players.
+    func walkingHeight(at x: CGFloat, shelf: CGFloat) -> CGFloat {
+        let x = Float(x)
+        var y = max(Float(shelf), ground.surface(ground.clampedIndex(at: x)))
+        if let layer = dockSnow, let i = layer.index(at: x) {
+            y = max(y, layer.surface(i))
+        }
+        return CGFloat(y)
+    }
+
+    func localEdge(_ edge: PlayEdge, origin: CGPoint) -> PlayEdge {
+        PlayEdge(id: edge.id, left: edge.left - origin.x, right: edge.right - origin.x,
+                 y: edge.y - origin.y, snow: ledges[edge.id], origin: origin)
+    }
+
+    // One small stroke, shared between nearby columns. The player's shovel is
+    // independent of the menu tool and never clears the entire drift.
+    func dig(at point: CGPoint, window: CGWindowID?) {
+        let x = Float(point.x)
+        let layer: SnowLayer
+        if let window {
+            guard let ledge = ledges[window] else { return }
+            layer = ledge
+        } else if let dock = dockSnow, let i = dock.index(at: x),
+                  abs(dock.surface(i) - Float(point.y)) < 10 {
+            layer = dock
+        } else { layer = ground }
+        guard let center = layer.index(at: x) else { return }
+        let radius = Int(10 / layer.columnWidth)
+        for i in max(0, center - radius)...min(layer.count - 1, center + radius) where layer.visible[i] {
+            let amount = min(layer.heights[i] - layer.leaves[i], max(0, 1.6 - abs(layer.centerX(i) - x) * 0.15))
+            guard amount > 0 else { continue }
+            layer.remove(snow: amount, from: i)
+            heightsChanged = true
+        }
+        layer.refreshTop()
+    }
+
+    /// One coordinated pass to reach a buried sledder. Digging affects the
+    /// existing snow columns, so feet and subsequent falling flakes use the cleared ground.
+    func clearPlaySnow(in range: ClosedRange<CGFloat>, above limit: CGFloat, fraction: CGFloat) {
+        for layer in [ground] + (dockSnow.map { [$0] } ?? []) {
+            let from = layer.clampedIndex(at: Float(range.lowerBound))
+            let to = layer.clampedIndex(at: Float(range.upperBound))
+            var moved: Float = 0
+            for i in from...to where range.contains(CGFloat(layer.centerX(i))) && layer.visible[i] {
+                let depth = layer.heights[i] - layer.leaves[i]
+                let excess = layer.surface(i) - Float(limit)
+                let amount = min(depth, excess, max(2, depth * Float(fraction)))
+                if amount <= 0 { continue }
+                layer.remove(snow: amount, from: i)
+                moved += amount * layer.columnWidth
+            }
+            guard moved > 0 else { continue }
+            layer.refreshTop()
+            heightsChanged = true
+            let x = Float(range.upperBound) + 10
+            let y = max(Float(limit) + 8, layer.surface(layer.clampedIndex(at: x)) + 4)
+            release(min(145, moved * 0.13), at: SIMD2(x, y), velocity: SIMD2(85, 100),
+                    spread: SIMD2(6, 8), scatter: 0.48)
+        }
+    }
+
+    func landing(at x: CGFloat, below y: CGFloat, includeWindows: Bool = true) -> (surface: CGFloat, depth: CGFloat) {
+        let x = Float(x)
+        var top: Float = 0, depth: Float = 0
+        for layer in layers {
+            guard let i = layer.index(at: x), layer === ground || layer.visible[i],
+                  layer.floor(i) <= Float(y) + 1, layer.surface(i) >= top else { continue }
+            if layer !== ground && !layer.isDock && (!includeWindows || layer.heights[i] < 0.5) { continue }
+            top = layer.surface(i)
+            depth = max(0, layer.heights[i] - layer.leaves[i])
+        }
+        return (CGFloat(top), CGFloat(depth))
+    }
+
+    var holdingPlayer = false
     private let cursorOffset = SIMD2<Float>(4, -8)
     private let gravity: Float = 2500
     private let grainDrag: Float = 0.8
@@ -716,8 +814,6 @@ final class SnowSimulation {
     /// Snowballs thrown into the wallpaper's picture, away from the screen: each shrinks as it goes off, and is hidden
     /// behind what in the picture is nearer than it.
     private var pictureBalls: [PictureBall] = []
-    /// Something in the picture wants the snow going, as a figure walking in it: the simulation does not rest.
-    var keepsAwake = false
     private var hitAt: Double = -10
 
     /// How far the whole scene is jolted, as if the screen it is on had been hit by a snowball.
@@ -771,18 +867,25 @@ final class SnowSimulation {
         didSet {
             guard newYear != oldValue else { return }
             tree = newYear ? ChristmasTree() : nil
-            tree?.base = SIMD2(treeX, -(ChristmasTree.height + 40))
+            tree?.base = treeStand - SIMD2(0, ChristmasTree.height + 40)
         }
     }
     private(set) var tree: ChristmasTree?
     /// Seconds past the New Year's midnight while it is celebrated, from the countdown on; nil otherwise.
     var celebration: Double?
-    private var celebratedAt: Double?
-    /// How many rockets go up a minute now, on average.
-    var fireworksPerMinute: Float = 0
-    private(set) var fireworks: Fireworks?
-    /// Where the tree's trunk stands, from the left edge of the screen.
-    let treeX: Float = 124
+    /// Keep the trunk, falling snow and presents in the same display coordinates.
+    private(set) var treeStand = SIMD2<Float>(124, 0)
+
+    func placeTree(on dock: CGRect?) {
+        var stand = SIMD2<Float>(124, 0)
+        if let dock, dock.height > 4 {
+            let inset = min(dock.width / 2, ceil(dock.height * 0.42) + 77)
+            stand = SIMD2(Float((dock.minX + inset).rounded()), Float(ceil(dock.maxY)))
+        }
+        guard stand != treeStand else { return }
+        tree?.base += stand - treeStand
+        treeStand = stand
+    }
 
     init(width: Float, height: Float, intensity: Float) {
         self.width = width
@@ -801,12 +904,27 @@ final class SnowSimulation {
         updateTarget()
     }
 
+    private func settleCoverage(dt: Float) {
+        for layer in layers {
+            layer.refreshTop()
+            layer.previousBaseY = layer.base.y
+        }
+        if ground.meltExcess(dt: dt, area: width * height, shelf: dockSnow) {
+            heightsChanged = true
+        }
+        for layer in ledgeList where !layer.isDock {
+            if layer.meltExcess(dt: dt, area: layer.width * layer.face) {
+                heightsChanged = true
+            }
+        }
+    }
+
     var pileTop: Float { ground.top }
     var hasSnow: Bool { !lying.isEmpty || layers.contains { $0.top > 0.5 } }
     /// Nothing falls, lies, waits for its window or haunts, and nothing will until the snow is stirred.
     var isEmpty: Bool {
         intensity <= 0 && !halloween && tree == nil && flakes.isEmpty && grains.isEmpty && motes.isEmpty && powder.isEmpty && ghosts.isEmpty
-            && fallingSigns.isEmpty && snowballs.isEmpty && pictureBalls.isEmpty && !keepsAwake && gust == nil && !dormant.values.contains { $0.ledge.top > 0 }
+            && fallingSigns.isEmpty && snowballs.isEmpty && pictureBalls.isEmpty && gust == nil && !dormant.values.contains { $0.ledge.top > 0 }
             && parking.isEmpty && lying.isEmpty && nextMode == nil
             && splashes.isEmpty && glassDrops.isEmpty && !wet
             && !layers.contains { $0.top > 0 } && !pictureThaws
@@ -828,6 +946,7 @@ final class SnowSimulation {
         ground.resize(columns: Self.columnCount(for: width, columnWidth: columnWidth))
         self.width = width
         self.height = height
+        settleCoverage(dt: 0)
         updateTarget()
     }
 
@@ -865,20 +984,16 @@ final class SnowSimulation {
             nextMode = nil
             modes = next
         }
+        settleCoverage(dt: dt)
         spawnFlakes()
         if halloween { settlePumpkins(dt: dt) }
         if let tree {
             tree.celebration = celebration.map(Float.init)
             tend(tree, dt: dt)
-            celebrate(around: tree, dt: dt)
         }
 
-        for layer in layers {
-            layer.refreshTop()
-            layer.previousBaseY = layer.base.y
-        }
         // Only a cursor that actually displaces snow needs the full rate; one passing near it or resting in it changes nothing.
-        let pushed = clock - lastWindowMotion < 0.6 || clock - lastCursorPush < 0.3 || gust != nil || !(fireworks?.isEmpty ?? true) || !snowballs.isEmpty || clock - hitAt < 0.6
+        let pushed = clock - lastWindowMotion < 0.6 || clock - lastCursorPush < 0.3 || gust != nil || !snowballs.isEmpty || clock - hitAt < 0.6
         // Nor does powder hanging in the air: what throws it up asks for the rate it needs.
         // The steady trickle off window corners is a few tiny grains at a time; they read fine at the calm rate.
         let flying = grains.count > 24 || clock < scatteredUntil || abs(slideWind) > 20
@@ -1205,17 +1320,11 @@ final class SnowSimulation {
 
     // MARK: - New Year
 
-    /// The tree belongs to the desktop, as the pumpkins do: one a window or the Dock covers sinks below the screen's
-    /// edge until it moves off it. Snow shaken off its boughs falls as loose snow and lumps.
     private func tend(_ tree: ChristmasTree, dt: Float) {
-        let reach: Float = 24
-        let dock = layers.first(where: \.isDock).map { SIMD4($0.base.x - reach, 0, $0.base.x + $0.width + reach, $0.base.y + reach) }
-        let covers = windowFrames + (dock.map { [$0] } ?? [])
-        let left = treeX - 70, right = treeX + 70
-        let covered = covers.contains { $0.x < right && $0.z > left && $0.y < ChristmasTree.height + 20 && $0.w > 0 }
-        let target: Float = covered ? -(ChristmasTree.height + 40) : 0
-        tree.base = SIMD2(treeX, tree.base.y + (target - tree.base.y) * min(1, dt * 5))
-        let shown = tree.base.y > -ChristmasTree.height
+        // The entire foreground decoration enters as a unit and stays on the shelf.
+        let rise = treeStand.y - tree.base.y
+        if rise != 0 { tree.base.y += abs(rise) < 0.01 ? rise : rise * min(1, dt * 5) }
+        let shown = tree.base.y > treeStand.y - ChristmasTree.height
         tree.step(dt: dt, wind: windSpeed(), cursor: shown ? cursor : nil, cursorVelocity: cursorVelocity, thaws: thaws) { area, position, velocity, spread in
             // As off a window: some of it holds together in lumps, the rest goes as loose snow. It starts just clear of
             // the bough it came off, so that bough doesn't catch it straight back.
@@ -1224,21 +1333,7 @@ final class SnowSimulation {
             release(area * (1 - cohesion), at: at, velocity: velocity, spread: spread, scatter: 0.25)
             if cohesion > 0 { throwLump(area * cohesion, at: at, velocity: velocity) }
         }
-        tree.settlePresents(surface: { [ground] x in ground.surface(ground.clampedIndex(at: x)) }, dt: dt)
         if tree.touched { lastCursorPush = clock }
-    }
-
-    /// How high, from the screen's bottom, the topmost thing in the picture at least as near as `near` reaches at `x`;
-    /// nil where there is none.
-    private func ridge(at x: Float, nearerThan near: Float) -> Float? {
-        let cells = terrainCells
-        guard terrain != nil, cells.width > 0 else { return nil }
-        let column = min(max(Int(x) / cells.size, 0), cells.width - 1)
-        let level = UInt8(min(max(near, 0), 1) * 255)
-        for row in 0..<cells.height where terrainNear[row * cells.width + column] >= level {
-            return height - Float(row * cells.size)
-        }
-        return nil
     }
 
     /// What stands in front of the desktop: the windows and the Dock, left, bottom, right and top.
@@ -1246,24 +1341,6 @@ final class SnowSimulation {
         var frames = windowFrames
         if let dock = layers.first(where: \.isDock) { frames.append(SIMD4(dock.origin.x, 0, dock.origin.x + dock.width, dock.origin.y)) }
         return frames
-    }
-
-    /// Fireworks now and then through the season, more and more toward the New Year; at midnight a rocket right away,
-    /// and sparklers in the hands come out of the presents.
-    private func celebrate(around tree: ChristmasTree, dt: Float) {
-        let midnight = (celebratedAt ?? -1) < 0 && (celebration ?? -1) >= 0
-        celebratedAt = celebration
-        if fireworks == nil, fireworksPerMinute > 0 || celebration != nil {
-            let fireworks = Fireworks(width: width, height: height, left: treeX + 150)
-            fireworks.behind = { [unowned self] x, near in ridge(at: x, nearerThan: near) }
-            self.fireworks = fireworks
-        }
-        // Let off far away in the wallpaper too, while its depth is known.
-        fireworks?.span = terrain != nil && pictureDepth ? (terrainSpan.far, terrainSpan.close) : nil
-        guard let fireworks else { return }
-        fireworks.step(dt: dt, perMinute: fireworksPerMinute, midnight: midnight)
-        for point in tree.sparklers { fireworks.sparkle(at: point, dt: dt) }
-        if fireworksPerMinute == 0, celebration == nil, fireworks.isEmpty { self.fireworks = nil }
     }
 
     // MARK: - Snow in the picture
@@ -1395,7 +1472,7 @@ final class SnowSimulation {
     /// Over a window or the Dock it is in front of them, not in the picture. Returns whether it is gone.
     private func fallsInPicture(_ flake: Flake) -> Bool {
         // Most flakes are over the sky or still in front of what is under them: those are told apart first, cheaply.
-        guard flake.position.y < pictureTop, flake.position.y >= 0 else { return false }
+        guard flake.position.y < min(pictureTop, height * 0.5), flake.position.y >= 0 else { return false }
         let x = flake.position.x, y = height - flake.position.y
         guard x >= 0, x < width else { return false }
         if frontCover[min(Int(y) / Self.frontCell, frontSize.height - 1) * frontSize.width + min(Int(x) / Self.frontCell, frontSize.width - 1)] { return false }
@@ -2311,7 +2388,8 @@ final class SnowSimulation {
         for layer in heldLayers { layer.releaseSupport() }
         heldLayers.removeAll(keepingCapacity: true)
 
-        let center = point + cursorOffset
+        guard point.x >= 0, point.x <= width, point.y >= 0, point.y <= height else { resetPointer(); return }
+        let center = shoveling ? point : point + cursorOffset
         guard let previous = cursor else {
             cursor = center
             return
@@ -2319,11 +2397,17 @@ final class SnowSimulation {
         cursor = center
 
         let delta = center - previous
+        if shoveling && delta == .zero {
+            cursorVelocity = .zero
+            return
+        }
         var velocity = delta / max(dt, 1.0 / 240)
         let speed = simd_length(velocity)
         if speed > 3000 { velocity *= 3000 / speed }
         cursorVelocity += (velocity - cursorVelocity) * 0.5
 
+        // A fast brush scatters powder. Only the manual shovel clears whole columns.
+        guard !holdingPlayer, shoveling || !modes.contains(.snow) || speed > 300 else { return }
         let low = min(center.y, previous.y) - cursorRadius
         let high = max(center.y, previous.y) + cursorRadius
         let left = min(center.x, previous.x) - cursorRadius
@@ -2376,6 +2460,15 @@ final class SnowSimulation {
             let top = local + half - bedLevel
             guard top > bottom else { continue }
             let h = layer.heights[i]
+            if shoveling && h > bottom && layer.floor(i) + h >= center.y - half {
+                let amount = h - layer.leaves[i]
+                if amount > 0 {
+                    layer.remove(snow: amount, from: i)
+                    heightsChanged = true
+                    lastCursorPush = clock
+                }
+                continue
+            }
             let buried = h > top
             if final && !buried && h >= bottom - 1 {
                 if !heldLayers.contains(where: { $0 === layer }) { heldLayers.append(layer) }
@@ -2384,7 +2477,8 @@ final class SnowSimulation {
             guard h > bottom + 0.01 else { continue }
 
             // A buried cursor only displaces the snow it sweeps through; the rest rests on top of it.
-            let removed = buried ? (top - bottom) * min(1, travel / (2 * radius)) : h - bottom
+            let swept = buried ? (top - bottom) * min(1, travel / (2 * radius)) : h - bottom
+            let removed = modes.contains(.snow) && !shoveling ? min(swept, 0.12 * h, travel) : swept
             guard removed > 0.001 else { continue }
             let blend = layer.blend(i)
             layer.set(i, h - removed)
@@ -2586,7 +2680,8 @@ final class SnowSimulation {
                             flip: isFlower(flake.leaf, petal: petal) ? flowerTilt(seed: flake.leaf, phase: flake.phase).face : tumble(flake.leaf),
                             drift: flake.velocity.x)
                     } else {
-                        hit.layer.deposit(flake.size * flake.size * deposition * flake.mass * hit.layer.fill(hit.index), at: flake.position.x, wide: true)
+                        let gain = thaws ? hit.layer.fill(hit.index) : 1
+                        hit.layer.deposit(flake.size * flake.size * deposition * flake.mass * gain, at: flake.position.x, wide: true)
                     }
                     heightsChanged = true
                     recycle(i)
@@ -2607,7 +2702,7 @@ final class SnowSimulation {
 
     /// The air a moving cursor drags along, which carries off what falls through it; nil while it is still.
     private func cursorWake() -> (center: SIMD2<Float>, velocity: SIMD2<Float>)? {
-        guard let cursor else { return nil }
+        guard !holdingPlayer, let cursor else { return nil }
         let speed = simd_length(cursorVelocity)
         guard speed > 20 else { return nil }
         return (cursor, speed > 500 ? cursorVelocity * (500 / speed) : cursorVelocity)

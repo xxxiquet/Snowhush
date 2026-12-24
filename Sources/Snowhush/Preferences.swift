@@ -44,6 +44,9 @@ enum Preferences {
     private static let halloweenSkippedKey = "halloweenSkipped"
     private static let newYearKey = "newYearOn"
     private static let newYearSkippedKey = "newYearSkipped"
+    private static let weatherEnabledKey = "weatherEnabled"
+    private static let dockTreeKey = "dockTree"
+    private static let dockPlayersKey = "dockPlayers"
     private static let modeKey = "mode"
     private static let mixedKey = "mixed"
     private static let mixKey = "mix"
@@ -64,10 +67,11 @@ enum Preferences {
             defaults.removeObject(forKey: snowfallKey)
         }
         defaults.register(defaults: [
+            welcomedKey: true,
             intensityKey: calm ? 0.25 : 0.5,
             behindWindowsKey: false,
             showOverFullScreenKey: false,
-            meltSnowKey: true,
+            meltSnowKey: false,
             groundKey: true,
             dockKey: true,
             widgetsKey: true,
@@ -82,6 +86,9 @@ enum Preferences {
             newYearSkippedKey: 0,
             autumnKey: false,
             mixedKey: false,
+            weatherEnabledKey: true,
+            dockTreeKey: true,
+            dockPlayersKey: true,
             fallingOpacityKey: 1.0,
             windDirectionKey: Wind.calm.direction,
             windRandomKey: false,
@@ -212,7 +219,22 @@ enum Preferences {
     }
 
     /// What falls.
-    static var modes: [Mode] { mixed ? mix : [mode] }
+    static var weatherEnabled: Bool {
+        get { defaults.object(forKey: weatherEnabledKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: weatherEnabledKey) }
+    }
+
+    static var dockTree: Bool {
+        get { defaults.object(forKey: dockTreeKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: dockTreeKey) }
+    }
+
+    static var dockPlayers: Bool {
+        get { defaults.object(forKey: dockPlayersKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: dockPlayersKey) }
+    }
+
+    static var modes: [Mode] { weatherEnabled ? (mixed ? mix : [mode]) : [] }
 
     /// How opaque snow, leaves and rain are while they fall.
     static var fallingOpacity: Double {

@@ -135,7 +135,11 @@ final class ChristmasTree {
     private(set) var bulbs: [Bulb] = []
     private(set) var presents: [Present] = []
     /// The middle of the trunk's foot.
-    var base = SIMD2<Float>(120, 0)
+    var base = SIMD2<Float>(120, 0) {
+        didSet {
+            for i in presents.indices { presents[i].bottom = base.y }
+        }
+    }
     /// How far the top of the tree leans over, and how fast.
     private(set) var sway: Float = 0
     private var swayVelocity: Float = 0
@@ -145,12 +149,10 @@ final class ChristmasTree {
     private(set) var touched = false
     /// Whether anything still moves enough to be seen.
     private(set) var moving = true
-    /// Seconds past the New Year's midnight, from the countdown before it until the fireworks are over; nil otherwise.
+    /// Seconds past the New Year's midnight, from the countdown before it through the celebration; nil otherwise.
     var celebration: Float?
     /// How brightly the star shines.
     private(set) var starGlow: Float = 1
-    /// Where the hands out of the presents hold sparklers, at midnight.
-    private(set) var sparklers: [SIMD2<Float>] = []
 
     init() {
         var random = TreeRandom()
@@ -336,6 +338,14 @@ final class ChristmasTree {
         twinkle()
         tendPresents(dt: dt, cursor: cursor, shed: shed)
         moving = energy > 0.4 || abs(wind) > 1 || touched
+    }
+
+    func nudgeFromPlayer() {
+        swayVelocity -= 32
+        for i in boughs.indices where boughs[i].height < 75 && boughs[i].reach.x > 20 {
+            boughs[i].velocity.y += 74
+        }
+        for i in baubles.indices { baubles[i].spin += i.isMultiple(of: 2) ? 2 : -2 }
     }
 
     private func swayTrunk(dt: Float, wind: Float) {
@@ -713,7 +723,6 @@ final class ChristmasTree {
             }.min { abs(point.x - base.x - presents[$0].offset) < abs(point.x - base.x - presents[$1].offset) }
         }
         let cheering = celebration.map { $0 >= 0 && $0 < 55 } ?? false
-        sparklers.removeAll(keepingCapacity: true)
         for k in presents.indices {
             var present = presents[k]
             present.since += dt
@@ -737,17 +746,13 @@ final class ChristmasTree {
             var stiffness: Float = 14
             switch present.phase {
             case .cheering:
-                // Midnight: every hand is out, waving a sparkler.
+                // Midnight: every hand is out, waving.
                 lidTarget = 0.62
                 present.arm = min(1, present.arm + dt * 2.6)
                 present.grip = min(0.85, present.grip + dt * 4)
                 let k = Float(k)
                 target = shoulder + SIMD2(sin(time * 1.3 + k * 2) * 12, 40 + 5 * sin(time * 2.1 + k))
                 present.wave = sin(time * 9 + k * 1.7) * 0.4
-                if present.arm > 0.6 {
-                    let direction = simd_normalize(present.hand - shoulder + SIMD2(0, 0.01))
-                    sparklers.append(present.hand + direction * 2 + SIMD2(0, 9))
-                }
                 if !cheering {
                     present.phase = .retreating
                     present.since = 0
@@ -813,7 +818,6 @@ final class ChristmasTree {
                 if present.arm <= 0, present.lid < 0.03 {
                     present.phase = .shut
                     present.rested = time + 1.5
-                    present.bottom += 1.5
                 }
             }
             if present.phase != .shut { touched = true }
@@ -834,16 +838,6 @@ final class ChristmasTree {
         }
     }
 
-    /// Each present sits on the drift under it, sunk into it a little.
-    func settlePresents(surface: (Float) -> Float, dt: Float) {
-        for k in presents.indices {
-            let x = base.x + presents[k].offset
-            let half = presents[k].width * 0.3
-            let level = (surface(x - half) + surface(x) + surface(x + half)) / 3
-            let target = max(base.y, base.y + level - presents[k].height * 0.3)
-            presents[k].bottom += (target - presents[k].bottom) * min(1, dt * 5)
-        }
-    }
 }
 
 /// A fixed sequence, so the tree grows the same every time.

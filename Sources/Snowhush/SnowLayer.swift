@@ -38,6 +38,51 @@ final class SnowLayer {
     var faceOccluders: [SIMD4<Float>] = []
     /// Lies on the Dock's shelf, and so is drawn below the Dock.
     var isDock = false
+
+    // Coverage is the area of snow in the columns, independent of their height
+    // above the screen. A shelf overlapping a ground drift adds only its exposed part.
+    private var meltTarget: Float?
+    func snowArea(over lower: SnowLayer? = nil) -> Float {
+        var sum: Float = 0
+        for i in heights.indices {
+            let depth = heights[i] - leaves[i]
+            guard depth > 0 else { continue }
+            var overlap: Float = 0
+            if let lower, let j = lower.index(at: centerX(i)) {
+                let bottom = max(floor(i), lower.floor(j))
+                let top = min(floor(i) + depth, lower.floor(j) + lower.heights[j] - lower.leaves[j])
+                overlap = max(0, top - bottom)
+            }
+            sum += depth - overlap
+        }
+        return sum * columnWidth
+    }
+
+    /// The ground and its Dock share one cycle. Each window has its own cycle.
+    func meltExcess(dt: Float, area: Float, shelf: SnowLayer? = nil) -> Bool {
+        guard area > 0 else { return false }
+        let maximum = top * width + (shelf.map { $0.top * $0.width } ?? 0)
+        guard meltTarget != nil || maximum >= area * 0.5 else { return false }
+        let fraction = (snowArea() + (shelf?.snowArea(over: self) ?? 0)) / area
+        if fraction <= 0.4 { meltTarget = nil; return false }
+        guard meltTarget != nil || fraction >= 0.5 else { return false }
+        // Keep accepting new flakes. Start at the actual volume after a spill
+        // or resize so the excess recedes smoothly instead of vanishing at once.
+        let target = max(0.4, min(meltTarget ?? fraction, fraction) - dt * 0.01)
+        meltTarget = target > 0.4 ? target : nil
+        let ratio = max(0, 1 - target / fraction)
+        guard ratio > 0 else { return false }
+        func melt(_ layer: SnowLayer) {
+            for i in layer.heights.indices {
+                let amount = (layer.heights[i] - layer.leaves[i]) * ratio
+                if amount > 0 { layer.remove(snow: amount, from: i) }
+            }
+            layer.refreshTop()
+        }
+        melt(self)
+        if let shelf { melt(shelf) }
+        return true
+    }
     /// How far the window it lies on reaches down from its top edge: as far as a drop can run down it.
     var face: Float = 200
     /// Rain's spray on the window's glass: each droplet from the left end of its top edge, and how big it is.

@@ -95,3 +95,7 @@
 "fight.hint" = "⌘+点按墙纸来扔雪球";
 "fight.hint.ctrl" = "Ctrl+点按墙纸来扔雪球";
 "fight.hint.snowman" = "点按雪人来向他扔雪球";
+"shovel" = "雪铲";
+"weather.off" = "无降水";
+"dock.tree" = "圣诞树";
+"dock.players" = "冬日角色";

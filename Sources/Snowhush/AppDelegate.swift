@@ -1,9 +1,8 @@
 import AppKit
 import MetalKit
 import ServiceManagement
-import Sparkle
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUStandardUserDriverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var device: MTLDevice!
     private var screens: [ScreenSnow] = []
     private let displays = Displays()
@@ -12,7 +11,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
     private var behindWindows = false
     private var snowfallHeld = false
     private var halloween = false
-    private var newYear = false
     private var statusItem: NSStatusItem!
     private let intensitySlider = MenuSlider(range: 0...1)
     private let opacitySlider = MenuSlider(range: Preferences.opacityRange, captioned: false)
@@ -30,21 +28,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
     private var surfacesItem: NSMenuItem!
     private let surfacePicker = SurfacePicker()
     private var meltItem: NSMenuItem!
+    private var shovelItem: NSMenuItem!
+    private var shoveling = false
     private var clearItem: NSMenuItem!
     private var halloweenItem: NSMenuItem!
-    private var newYearItem: NSMenuItem!
-    private var fightItem: NSMenuItem?
-    private var shimmerTimer: Timer?
-    /// Max Smoothness as it was before this player came into a snowball fight's room, to go back to on leaving it.
-    private var performanceBeforeFight: Bool?
-    private var fightStatusItem: NSMenuItem?
-    private var fightInviteItem: NSMenuItem?
-    private var fightJoinItem: NSMenuItem?
-    /// A word on what was just done, shown in place of the room's state for a moment.
-    private var fightNotice: String?
-    private var fightNoticeTimer: Timer?
-    private var fightLeaveItem: NSMenuItem?
     private var mixedItem: NSMenuItem!
+    private var weatherOffItem: NSMenuItem!
+    private var dockTreeItem: NSMenuItem!
+    private var dockPlayersItem: NSMenuItem!
     private var modeItems: [(item: NSMenuItem, mode: Mode)] = []
     private var maxPerformanceItem: NSMenuItem!
     private var behindWindowsItem: NSMenuItem!
@@ -57,16 +48,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
     private let screenshots = ScreenshotWatch()
     private var screenLocked = false
     private var sessionInactive = false
-    private var updater: SPUStandardUpdaterController!
     private var welcome: WelcomeController?
     private let power = PowerMonitor()
     private var halloweenTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if AppMover.moveIfNeeded() {
-            NSApp.terminate(nil)
-            return
-        }
+        // The lock notification may have been posted before a login item started.
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        screenLocked = (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
         Preferences.registerDefaults()
         guard let device = Self.lowPowerDevice() ?? MTLCreateSystemDefaultDevice() else {
             NSApp.terminate(nil)
@@ -77,36 +66,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         thaws = Preferences.meltSnow
         behindWindows = Preferences.behindWindows
         snowfallHeld = !Preferences.welcomed
-        syncScreens()
-        // With no display attached yet, the snow comes once one is.
-        guard !screens.isEmpty || NSScreen.screens.isEmpty else {
-            NSApp.terminate(nil)
-            return
-        }
-
-        updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
         statusItem = makeStatusItem()
-        updateStatusIcon()
+        // With no display attached yet, the snow comes once one is.
+        syncScreens()
         refreshHalloween()
         halloweenTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refreshHalloween() }
         observeSystem()
         Marquee.enabled = Preferences.surfaces.contains(.selection)
-        // What the room comes to shows in the open menu at once.
-        observers.append(NotificationCenter.default.addObserver(forName: SnowballRoom.changed, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            boostForFight()
-            updateFightItems()
-            fightStatusItem?.menu?.items.forEach { $0.view?.needsDisplay = true }
-        })
         screenshots.stepAside = { [weak self] aside in self?.screens.forEach { $0.stepAside(aside) } }
         screenshots.start()
         if snowfallHeld {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.showWelcome() }
         }
     }
-
-    // A menu bar app has no Dock icon to badge, so update reminders are left to Sparkle's own gentle alerts.
-    var supportsGentleScheduledUpdateReminders: Bool { true }
 
     // MARK: - Displays
 
@@ -128,8 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
                 snow.simulation.snowfallHeld = snowfallHeld
                 snow.simulation.snowfallReleased = { [weak self] in self?.releaseSnowfall() }
                 snow.halloween = halloween
-                snow.newYear = newYear
-                snow.modes = Preferences.modes
+                if !Preferences.modes.isEmpty { snow.modes = Preferences.modes }
                 snow.maxFrameRate = Preferences.maxPerformance
                 snow.activityChanged = { [weak self] in self?.updateActivity() }
                 snow.apply(power.budget)
@@ -137,6 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
             }
         }
         displays.snows = screens
+        for snow in screens {
+            configureScene(snow)
+            snow.shoveling = shoveling
+        }
         updateActivity()
     }
 
@@ -169,8 +144,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
 
     // MARK: - Menu
 
-    private func makeStatusItem() -> NSStatusItem {
+    func makeStatusItem() -> NSStatusItem {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = "Snowhush"
+        item.isVisible = true
+        let image = NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Snowhush")
+        item.button?.image = image ?? NSImage(named: NSImage.applicationIconName)
+        item.button?.imagePosition = .imageOnly
+        item.button?.imageScaling = .scaleProportionallyDown
+        item.button?.toolTip = "Snowhush"
+        item.button?.setAccessibilityLabel("Snowhush")
 
         let menu = NSMenu()
         menu.delegate = self
@@ -237,6 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         menu.addItem(windButtonsItem)
         let modes = NSMenu()
         modes.autoenablesItems = false
+        weatherOffItem = toggle(tr("weather.off"), #selector(turnWeatherOff), to: modes)
         mixedItem = toggle(tr("mixed"), #selector(toggleMixed), to: modes)
         modes.addItem(.separator())
         modeItems = Mode.allCases.map { mode in
@@ -246,26 +230,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         }
         modes.addItem(.separator())
         halloweenItem = add(tr("halloween"), #selector(toggleHalloween), to: modes)
-        newYearItem = add(tr("newyear"), #selector(toggleNewYear), to: modes)
         menu.addItem(withTitle: tr("mode"), action: nil, keyEquivalent: "").submenu = modes
-        let fight = NSMenu()
-        fight.autoenablesItems = false
-        let status = fight.addItem(withTitle: "", action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        fightStatusItem = status
-        // They leave the menu open, to see the room open and who comes into it.
-        fightInviteItem = action(tr("fight.invite"), #selector(inviteToFight), to: fight)
-        fightJoinItem = action(tr("fight.join"), #selector(joinFight), to: fight)
-        fightLeaveItem = action(tr("fight.leave"), #selector(leaveFight), to: fight)
-        let fightRow = menu.addItem(withTitle: tr("fight"), action: nil, keyEquivalent: "")
-        fightRow.submenu = fight
-        fightRow.attributedTitle = Shimmer.title(tr("fight"), phase: 0)
-        fightItem = fightRow
         clearItem = add(tr("clear.snow"), #selector(clearSnow), to: menu)
         menu.addItem(.separator())
         let settings = NSMenu()
         settings.autoenablesItems = false
         settings.addItem(.sectionHeader(title: tr("behavior")))
+        shovelItem = toggle(tr("shovel"), #selector(toggleShovel), to: settings)
+        dockTreeItem = toggle(tr("dock.tree"), #selector(toggleDockTree), to: settings)
+        dockPlayersItem = toggle(tr("dock.players"), #selector(toggleDockPlayers), to: settings)
         meltItem = toggle(tr("melt.snow"), #selector(toggleMeltSnow), to: settings)
         deepInteractionItem = toggle(tr("deep"), #selector(toggleDeepInteraction), to: settings)
         settings.addItem(.separator())
@@ -277,47 +250,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         settings.addItem(.separator())
         settings.addItem(.sectionHeader(title: tr("general")))
         loginItem = toggle(tr("login"), #selector(toggleOpenAtLogin), to: settings)
-        let updates = settings.addItem(withTitle: tr("updates"), action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
-        updates.target = updater
         menu.addItem(withTitle: tr("settings"), action: nil, keyEquivalent: "").submenu = settings
-        add(tr("support"), #selector(openSponsors), to: menu).attributedTitle = Self.supportTitle
         menu.addItem(withTitle: tr("quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         item.menu = menu
         return item
     }
 
-    /// The site's sponsor heart, in its colour, ahead of the title: set as the item's image, the status menu doesn't
-    /// show it.
-    private static let supportTitle: NSAttributedString = {
-        let font = NSFont.menuFont(ofSize: 0)
-        let title = NSMutableAttributedString(string: tr("support"), attributes: [.font: font])
-        guard let heart = NSImage(systemSymbolName: "heart.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: font.pointSize * 0.85, weight: .regular).applying(.init(paletteColors: [NSColor(srgbRed: 0.92, green: 0.51, blue: 0.51, alpha: 1)])))
-        else { return title }
-        heart.isTemplate = false
-        let attachment = NSTextAttachment()
-        attachment.image = heart
-        attachment.bounds = CGRect(x: 0, y: (font.capHeight - heart.size.height) / 2, width: heart.size.width, height: heart.size.height)
-        title.insert(NSAttributedString(string: "  ", attributes: [.font: font]), at: 0)
-        title.insert(NSAttributedString(attachment: attachment), at: 0)
-        return title
-    }()
-
     @discardableResult
     private func add(_ title: String, _ action: Selector, to menu: NSMenu) -> NSMenuItem {
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
         item.target = self
-        return item
-    }
-
-    /// A row that does something and keeps the menu open.
-    private func action(_ title: String, _ action: Selector, to menu: NSMenu) -> NSMenuItem {
-        let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
-        let row = MenuToggle(action: action, target: self)
-        row.plain = true
-        row.fit(title)
-        item.view = row
         return item
     }
 
@@ -341,7 +284,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         windRow.fit(windItem.title, least: 0)
         refreshWindReset()
         let modes = Mode.allCases.filter(Preferences.modes.contains)
-        mixedItem.state = Preferences.mixed ? .on : .off
+        weatherOffItem.state = modes.isEmpty ? .on : .off
+        mixedItem.state = Preferences.mixed && !modes.isEmpty ? .on : .off
+        mixedItem.isEnabled = !modes.isEmpty
+        dockTreeItem.state = Preferences.dockTree ? .on : .off
+        dockPlayersItem.state = Preferences.dockPlayers ? .on : .off
+        dockTreeItem.isEnabled = modes == [.snow]
+        dockPlayersItem.isEnabled = modes == [.snow]
         for (item, mode) in modeItems { item.state = modes.contains(mode) ? .on : .off }
         // Rain neither heaps up nor lies about to clear away.
         let heaps = modes.filter { $0 != .rain }
@@ -364,12 +313,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         meltItem.state = thaws ? .on : .off
         meltItem.isEnabled = !surfaces.isEmpty
         deepInteractionItem.state = Preferences.depth ? .on : .off
+        shovelItem.state = shoveling ? .on : .off
+        shovelItem.isEnabled = !modes.isEmpty
         clearItem.isEnabled = screens.contains { $0.simulation.hasSnow || $0.simulation.spriteCount > 0 }
         halloweenItem.state = Halloween.isWanted ? .on : .off
         halloweenItem.isEnabled = modes == [.snow]
-        newYearItem.state = NewYear.isWanted ? .on : .off
-        newYearItem.isEnabled = modes == [.snow]
-        updateFightItems()
         maxPerformanceItem.state = Preferences.maxPerformance ? .on : .off
         behindWindowsItem.state = behindWindows ? .on : .off
         fullScreenItem.state = Preferences.showOverFullScreen ? .on : .off
@@ -406,7 +354,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
     private func select(intensity: Double) {
         Preferences.intensity = intensity
         for snow in screens { snow.simulation.intensity = Float(intensity) }
-        updateStatusIcon()
     }
 
     private func toggle(_ surface: Surfaces) {
@@ -416,7 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
             snow.simulation.accumulates = !surfaces.isEmpty
             snow.simulation.groundSettles = surfaces.contains(.ground)
             snow.picture?.frost = surfaces.contains(.wallpaper)
-            snow.picture?.wanted = surfaces.contains(.wallpaper) || Preferences.depth
+            snow.picture?.wanted = Preferences.weatherEnabled && (surfaces.contains(.wallpaper) || Preferences.depth)
         }
         Marquee.enabled = surfaces.contains(.selection)
         if surfaces.isDisjoint(with: .tracked) { screens.forEach { $0.dropWindowSnow() } }
@@ -436,8 +383,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         Preferences.depth.toggle()
         for snow in screens {
             snow.picture?.depth = Preferences.depth
-            snow.picture?.wanted = surfaces.contains(.wallpaper) || Preferences.depth
+            snow.picture?.wanted = Preferences.weatherEnabled && (surfaces.contains(.wallpaper) || Preferences.depth)
         }
+    }
+
+    @objc private func toggleShovel() {
+        shoveling.toggle()
+        for snow in screens { snow.shoveling = shoveling }
     }
 
     @objc private func clearSnow() {
@@ -461,13 +413,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         Preferences.showInScreenshots.toggle()
         for snow in screens {
             snow.window.showsInScreenshots = Preferences.showInScreenshots
+            snow.scene.showsInScreenshots = Preferences.showInScreenshots
             snow.dock.window.showsInScreenshots = Preferences.showInScreenshots
             snow.picture?.showsInScreenshots = Preferences.showInScreenshots
         }
-    }
-
-    @objc private func openSponsors() {
-        NSWorkspace.shared.open(URL(string: "https://github.com/sponsors/mbezruchko")!)
     }
 
     @objc private func toggleOpenAtLogin() {
@@ -483,9 +432,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         }
     }
 
+    @objc private func toggleDockTree() {
+        Preferences.dockTree.toggle()
+        for snow in screens { configureScene(snow) }
+    }
+
+    @objc private func toggleDockPlayers() {
+        Preferences.dockPlayers.toggle()
+        for snow in screens { configureScene(snow) }
+    }
+
+    @objc private func turnWeatherOff() {
+        guard Preferences.weatherEnabled else { return }
+        Preferences.weatherEnabled = false
+        switchModes()
+    }
+
+    private func configureScene(_ snow: ScreenSnow) {
+        snow.configureScene(modes: Preferences.modes, tree: Preferences.dockTree, players: Preferences.dockPlayers)
+        snow.picture?.wanted = Preferences.weatherEnabled && (surfaces.contains(.wallpaper) || Preferences.depth)
+    }
+
     /// Mixed, a third mode picked takes the place of the one picked before the other.
     @objc private func chooseMode(_ sender: NSMenuItem) {
         guard let mode = modeItems.first(where: { $0.item === sender })?.mode else { return }
+        if !Preferences.weatherEnabled {
+            Preferences.mode = mode
+            Preferences.mixed = false
+            Preferences.weatherEnabled = true
+            switchModes()
+            return
+        }
         if Preferences.mixed {
             let mix = Preferences.mix
             guard !mix.contains(mode) else { return }
@@ -511,10 +488,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
 
     private func switchModes() {
         refreshHalloween()
-        updateStatusIcon()
         let direction = screens.first?.simulation.breezeDirection ?? -1
         let calm = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        for snow in screens { snow.simulation.switchMode(to: Preferences.modes, direction: direction, calm: calm) }
+        let modes = Preferences.modes
+        for snow in screens {
+            if !modes.isEmpty { snow.simulation.switchMode(to: modes, direction: direction, calm: calm) }
+            configureScene(snow)
+        }
     }
 
     @objc private func toggleMaxPerformance() {
@@ -526,142 +506,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         for snow in screens { snow.maxFrameRate = on }
     }
 
-    /// In a snowball fight's room the snow runs at full frame rate, snowballs flying smooth; leaving it, Max Smoothness
-    /// goes back to what it was.
-    private func boostForFight() {
-        let inRoom = SnowballRoom.shared.me != nil
-        if inRoom, performanceBeforeFight == nil {
-            performanceBeforeFight = Preferences.maxPerformance
-            setMaxPerformance(true)
-        } else if !inRoom, let before = performanceBeforeFight {
-            performanceBeforeFight = nil
-            setMaxPerformance(before)
-        }
-    }
-
     @objc private func toggleHalloween() {
         Halloween.toggle()
         refreshHalloween()
     }
 
-    /// While the menu is open, and only then, the wind pad follows a wandering wind and the snowball fight's name
-    /// shimmers.
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         windPad.showing = true
-        guard let item = fightItem, shimmerTimer == nil else { return }
-        let start = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { _ in
-            item.attributedTitle = Shimmer.title(tr("fight"), phase: CGFloat((CACurrentMediaTime() - start) / 2.5))
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        shimmerTimer = timer
     }
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         windPad.showing = false
-        shimmerTimer?.invalidate()
-        shimmerTimer = nil
     }
 
-    /// The snowball fight's room as it is now: what is going on, and what can be done.
-    private func updateFightItems() {
-        guard let status = fightStatusItem else { return }
-        let room = SnowballRoom.shared
-        let invite = room.invite != nil ? tr("fight.copy") : tr("fight.invite")
-        fightInviteItem?.title = invite
-        (fightInviteItem?.view as? MenuToggle)?.fit(invite)
-        fightLeaveItem?.isHidden = room.state == .none
-        if let notice = fightNotice {
-            status.isHidden = false
-            status.title = notice
-            return
-        }
-        switch room.state {
-        case .none:
-            status.isHidden = true
-        case .opening:
-            status.isHidden = false
-            status.title = tr("fight.opening")
-        case .joining:
-            status.isHidden = false
-            status.title = tr("fight.joining")
-        case .open:
-            status.isHidden = false
-            // The round: what is left of each snowman, this player's first; once it is won, who won it.
-            let everyone = (room.me.map { [$0] } ?? []) + room.players.map(\.id)
-            if let winner = room.winner {
-                status.title = winner == room.me ? tr("fight.youwon") : String(format: tr("fight.won"), room.name(of: winner))
-            } else if room.players.isEmpty {
-                status.title = tr("fight.waiting")
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard let menu = statusItem?.menu else { return false }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let button = statusItem.button, button.window?.occlusionState.contains(.visible) == true {
+                button.performClick(nil)
             } else {
-                status.title = everyone.map { "\(room.name(of: $0)) ♥\(room.hearts(of: $0))" }.joined(separator: " · ")
+                menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             }
-        case let .failed(reason):
-            status.isHidden = false
-            status.title = reason
         }
+        return true
     }
-
-    /// Opens a room, its invite link going to the clipboard; in one already, copies its link again.
-    @objc private func inviteToFight() {
-        let room = SnowballRoom.shared
-        if let invite = room.invite {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(SnowballRoom.link(for: invite), forType: .string)
-            noteFight(tr("fight.copied"))
-        } else {
-            room.host()
-        }
-    }
-
-    /// Joins the room of the link on the clipboard; says so when there is none.
-    @objc private func joinFight() {
-        guard let text = NSPasteboard.general.string(forType: .string), SnowballRoom.holdsInvite(text) else {
-            noteFight(tr("fight.nolink"))
-            return
-        }
-        SnowballRoom.shared.join(text)
-    }
-
-    private func noteFight(_ notice: String) {
-        fightNotice = notice
-        fightNoticeTimer?.invalidate()
-        let timer = Timer(timeInterval: 2.5, repeats: false) { [weak self] _ in
-            self?.fightNotice = nil
-            self?.updateFightItems()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        fightNoticeTimer = timer
-        updateFightItems()
-    }
-
-    @objc private func leaveFight() {
-        SnowballRoom.shared.leave()
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        SnowballRoom.shared.leaveNow()
-        if let before = performanceBeforeFight { Preferences.maxPerformance = before }
-    }
-
-    /// An invite link clicked anywhere opens the app and brings it into the room.
-    func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first(where: { $0.scheme == "snowhush" && $0.host == "join" }) else { return }
-        SnowballRoom.shared.join(url.absoluteString)
-    }
-
-    @objc private func toggleNewYear() {
-        NewYear.toggle()
-        refreshHalloween()
-    }
-
-    private func updateStatusIcon() {
-        statusItem.button?.image = Self.icon(halloween: halloween, newYear: newYear, dimmed: Preferences.intensity <= 0)
-    }
-
-    private static let symbol: [Mode: String] = [.snow: "snowflake", .autumn: "leaf", .rain: "cloud.rain"]
 
     /// The integrated GPU on a Mac with two: asking for the default device would wake the discrete one and hold it
     /// awake for as long as the snow falls. The devices left unused are let go before the discrete GPU powers up.
@@ -669,35 +540,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUSta
         autoreleasepool { MTLCopyAllDevices().first { $0.isLowPower } }
     }
 
-    private static func icon(halloween: Bool, newYear: Bool, dimmed: Bool) -> NSImage? {
-        let image = halloween ? Halloween.icon : newYear ? NewYear.icon : Preferences.mode == .blossom ? Blossom.icon
-            : NSImage(systemSymbolName: Self.symbol[Preferences.mode] ?? "snowflake", accessibilityDescription: "Snowhush")
-        guard dimmed, let image else { return image }
-        // Dimmed by hand: the button's appearsDisabled also disables the slider in its menu, so Off could not be left.
-        let faded = NSImage(size: image.size, flipped: false) { rect in
-            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 0.4)
-            return true
-        }
-        faded.isTemplate = image.isTemplate
-        faded.accessibilityDescription = image.accessibilityDescription
-        return faded
-    }
-
-    /// Halloween or the New Year, whichever the snow keeps now. A season that comes round puts away the other
-    /// holiday turned on for every day, so only one of them is ticked.
     private func refreshHalloween() {
-        if NewYear.isSeason(), NewYear.isWanted, Preferences.halloween { Preferences.halloween = false }
-        if Halloween.isSeason(), Halloween.isWanted, Preferences.newYear { Preferences.newYear = false }
-        let holiday = Holiday.current
-        let spooky = holiday == .halloween, festive = holiday == .newYear
-        guard spooky != halloween || festive != newYear else { return }
+        let spooky = Halloween.isOn
+        guard spooky != halloween else { return }
         halloween = spooky
-        newYear = festive
-        updateStatusIcon()
-        for snow in screens {
-            snow.halloween = halloween
-            snow.newYear = newYear
-        }
+        for snow in screens { snow.halloween = halloween }
     }
 
     // MARK: - System

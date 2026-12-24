@@ -95,3 +95,7 @@
 "fight.hint" = "壁紙を⌘クリックで雪玉を投げる";
 "fight.hint.ctrl" = "壁紙をCtrlクリックで雪玉を投げる";
 "fight.hint.snowman" = "雪だるまをクリックで雪玉を投げる";
+"shovel" = "雪かき";
+"weather.off" = "降水なし";
+"dock.tree" = "クリスマスツリー";
+"dock.players" = "冬のキャラクター";

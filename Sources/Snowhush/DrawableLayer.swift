@@ -9,7 +9,7 @@ final class DrawableLayer {
     /// The drawable asked for ahead, and whether one is being asked for.
     private var ready: CAMetalDrawable?
     private var asking = false
-    private static let asked = DispatchQueue(label: "com.mbezruchko.Snowhush.drawables", qos: .userInteractive, attributes: .concurrent)
+    private static let asked = DispatchQueue(label: "local.snowhush.dock.drawables", qos: .userInteractive, attributes: .concurrent)
 
     init(_ layer: CAMetalLayer) {
         self.layer = layer

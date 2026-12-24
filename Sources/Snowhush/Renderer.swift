@@ -51,14 +51,13 @@ enum RendererError: Error {
 
 final class Renderer: NSObject, MTKViewDelegate {
     var cursorLocation: () -> SIMD2<Float> = { SIMD2(-10_000, -10_000) }
+    var dockVisible = true
+    var groundBelowDock = false
     var windowSurfaces: (CFTimeInterval) -> WindowUpdate? = { _ in nil }
     /// Snow on windows reaching over from other displays, which keep it.
     var borrowedSnow: () -> [BorrowedSnow] = { [] }
     /// Called after each step, for what the step sent on to other displays.
     var stepped: () -> Void = {}
-    /// Draws the fireworks, nil once there are none, at the desktop's level behind every window, and says whether it
-    /// did; if not, they are drawn here, kept off the windows by their frames.
-    var fireworksOnDesktop: (Fireworks?, Float) -> Bool = { _, _ in false }
     /// Frames per second while the snow is being disturbed: the display's highest rate, up to 120 on ProMotion screens.
     var interactiveFrameRate = 60
     var budget = PowerBudget.full
@@ -252,7 +251,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         simulation.setBorrowed(borrowedSnow())
         simulation.celebration = simulation.tree != nil ? NewYear.celebration() : nil
-        simulation.fireworksPerMinute = simulation.tree != nil ? NewYear.fireworksPerMinute() : 0
         let cursor = cursorLocation()
         let changed = simulation.step(dt: dt, cursor: cursor)
         stepped()
@@ -332,25 +330,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         if candles.count > 0 { uniforms.pumpkins.0 = candles[0] }
         if candles.count > 1 { uniforms.pumpkins.1 = candles[1] }
         if candles.count > 2 { uniforms.pumpkins.2 = candles[2] }
-        if let tree = simulation.tree { light(&uniforms, from: tree) }
+        if treeView?.isHidden == false, let tree = simulation.tree { light(&uniforms, from: tree) }
         let uniformsLength = MemoryLayout<Uniforms>.stride
 
         let glass = sprites > 0 && simulation.hasGlassDrops ? encodeField(sprites: spriteBuffer, count: sprites, into: commandBuffer, matching: pass, uniforms: uniforms) : nil
         if !simulation.hasGlassDrops { field = nil }
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
         drawPumpkins(pumpkins, with: encoder, uniforms: uniforms)
-        // Far off in the sky: behind the snow.
-        if !fireworksOnDesktop(simulation.fireworks, uniforms.time), let fireworks = simulation.fireworks, !fireworks.isEmpty,
-           let treeRenderer = treeRenderer ?? makeTreeRenderer() {
-            treeRenderer.encode(fireworks.sparks, with: encoder, uniforms: TreeUniforms(origin: .zero, size: uniforms.viewSize, time: uniforms.time, shake: SIMD2(uniforms.shake.x, uniforms.shake.y)),
-                                air: pictureAir(), covers: simulation.desktopCovers)
-        }
-        // The sparklers in the hands, in front of the tree, which stands under the snow, as the hands are.
-        if let held = simulation.fireworks?.held, !held.isEmpty, let treeRenderer = treeRenderer ?? makeTreeRenderer() {
-            treeRenderer.encode(held, with: encoder, uniforms: TreeUniforms(origin: .zero, size: uniforms.viewSize, time: uniforms.time, shake: SIMD2(uniforms.shake.x, uniforms.shake.y)),
-                                air: nil, covers: [])
-        }
-        drawPiles(piles.filter { !$0.isDock }, with: encoder, uniforms: uniforms, heights: heightBuffer)
+        drawPiles(piles.filter { !$0.isDock && !(groundBelowDock && $0.isGround) }, with: encoder, uniforms: uniforms, heights: heightBuffer)
         drawSigns(simulation.signs, with: encoder, uniforms: uniforms)
         if sprites > 0 {
             encoder.setRenderPipelineState(spritePipeline)
@@ -370,8 +357,19 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
         encoder.endEncoding()
-        encodeDock(piles.filter(\.isDock), into: commandBuffer, uniforms: uniforms, heights: heightBuffer)
+        encodeDock(piles.filter { (dockVisible && $0.isDock) || (groundBelowDock && $0.isGround) }, into: commandBuffer, uniforms: uniforms, heights: heightBuffer)
         encodeTree(into: commandBuffer, uniforms: uniforms)
+    }
+
+    /// The tree has its own layer. Keep it alive even when the full-size snow layer is hidden.
+    func drawTreeOnly(now: CFTimeInterval) {
+        guard simulation.tree != nil, let commandBuffer = queue.makeCommandBuffer() else { return }
+        let uniforms = Uniforms(viewSize: SIMD2(simulation.width, simulation.height), scale: 1,
+                                time: Float((now - epoch).truncatingRemainder(dividingBy: 1000)),
+                                columnWidth: simulation.columnWidth, light: SIMD4(ambient.light, 1),
+                                shadowTint: ambient.shadowTint)
+        encodeTree(into: commandBuffer, uniforms: uniforms)
+        commandBuffer.commit()
     }
 
     /// The garland's lowest bulbs, in three bunches across the tree, light the drift round its foot.
@@ -392,15 +390,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         uniforms.garland = (lights[0].0, lights[1].0, lights[2].0)
         uniforms.garlandColors = (lights[0].1, lights[1].1, lights[2].1)
-        // At midnight the bursts light the snow instead, the brightest ones.
-        guard let flashes = simulation.fireworks?.lights, !flashes.isEmpty else { return }
-        let slots = (0..<3).map { k -> (SIMD4<Float>, SIMD4<Float>) in
-            guard k < flashes.count else { return (.zero, .zero) }
-            let flash = flashes[k]
-            return (SIMD4(flash.position.x, flash.position.y, 420, flash.strength * 0.5), SIMD4(flash.color, 0))
-        }
-        uniforms.garland = (slots[0].0, slots[1].0, slots[2].0)
-        uniforms.garlandColors = (slots[0].1, slots[1].1, slots[2].1)
     }
 
     private func makeTreeRenderer() -> TreeRenderer? {
@@ -410,7 +399,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// Draws the tree into its own layer, and clears that once after the tree is gone.
     private func encodeTree(into commandBuffer: MTLCommandBuffer, uniforms: Uniforms) {
-        guard let treeView else { return }
+        guard let treeView, !treeView.isHidden else { return }
         let tree = simulation.tree.flatMap { $0.base.y > -ChristmasTree.height - 30 ? $0 : nil }
         guard tree != nil || treeDrawn else { return }
         let layer = treeView.metalLayer
@@ -535,7 +524,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             uniforms.origin = pile.origin
             uniforms.shake.z = pile.drift
             // Only the drift along the bottom of the screen starts in the very corner.
-            uniforms.shake.w = pile.origin == .zero && pile.bottom == 0 && !pile.isDock ? 1 : 0
+            uniforms.shake.w = pile.isGround ? 1 : 0
             uniforms.occluderCount = Int32(pile.occluders.count)
             var occluders = pile.occluders.isEmpty ? [SIMD4<Float>(repeating: 0)] : pile.occluders
             encoder.setVertexBytes(&uniforms, length: uniformsLength, index: 0)

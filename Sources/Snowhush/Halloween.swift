@@ -4,7 +4,7 @@ import AppKit
 /// turned on from the menu.
 enum Halloween {
     /// Whether it is Halloween, wanted or not.
-    /// Lets it be previewed on any day: defaults write com.mbezruchko.Snowhush previewHalloween -bool true
+    /// Lets it be previewed on any day: defaults write local.snowhush.dock previewHalloween -bool true
     static func isSeason(at date: Date = Date()) -> Bool {
         if UserDefaults.standard.bool(forKey: "previewHalloween") { return true }
         let parts = Calendar.current.dateComponents([.month, .day, .hour], from: date)
@@ -17,15 +17,12 @@ enum Halloween {
     }
 
     /// Whether the snow is spooky: Halloween wanted, and snow falling, not leaves or rain.
-    static var isOn: Bool { Holiday.current == .halloween }
+    static var isOn: Bool { isWanted && Preferences.modes == [.snow] }
 
-    /// Turned on in season, Halloween ends with the season; any other day, it stays on. Turning it on puts the New
-    /// Year away.
     static func toggle() {
         if isWanted {
             turnOff()
         } else {
-            NewYear.turnOff()
             if isSeason() { Preferences.halloweenSkipped = 0 } else { Preferences.halloween = true }
         }
     }

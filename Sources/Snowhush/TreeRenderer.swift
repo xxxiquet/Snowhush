@@ -34,9 +34,6 @@ final class TreeRenderer {
     private let queue: MTLCommandQueue
     private let boughPipeline: MTLRenderPipelineState
     private let decorPipeline: MTLRenderPipelineState
-    private let sparkPipeline: MTLRenderPipelineState
-    private var sparkBuffers: [MTLBuffer] = []
-    private var sparkSlot = 0
     private var needles: MTLTexture?
     private var buffers: [MTLBuffer] = []
     private var slot = 0
@@ -62,7 +59,6 @@ final class TreeRenderer {
         }
         boughPipeline = try pipeline("boughVertex", "boughFragment")
         decorPipeline = try pipeline("decorVertex", "decorFragment")
-        sparkPipeline = try pipeline("sparkVertex", "sparkFragment")
         buffers = (0..<3).compactMap { _ in device.makeBuffer(length: Self.bufferLength, options: .storageModeShared) }
     }
 
@@ -171,38 +167,6 @@ final class TreeRenderer {
         encoder.setVertexBuffer(buffer, offset: decorOffset, index: 0)
         encoder.setFragmentBuffer(buffer, offset: decorOffset, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: decor.count)
-    }
-
-    /// The fireworks' sparks, each a glowing streak along its flight.
-    /// They are on the desktop: `covers`, the windows and the Dock in front of it, hide them.
-    func encode(_ sparks: [Fireworks.Spark], with encoder: MTLRenderCommandEncoder, uniforms: TreeUniforms, air: MTLTexture?, covers: [SIMD4<Float>]) {
-        guard !sparks.isEmpty else { return }
-        let length = sparks.count * MemoryLayout<TreePiece>.stride
-        if sparkBuffers.first.map({ $0.length < length }) ?? true {
-            // Two lots a frame, the fireworks and the sparklers, three frames in flight.
-            sparkBuffers = (0..<6).compactMap { _ in device.makeBuffer(length: max(length * 2, 64 * 1024), options: .storageModeShared) }
-        }
-        guard sparkBuffers.count == 6 else { return }
-        let buffer = sparkBuffers[sparkSlot % 6]
-        sparkSlot += 1
-        let pieces = buffer.contents().bindMemory(to: TreePiece.self, capacity: sparks.count)
-        for (k, spark) in sparks.enumerated() {
-            let dim: Float = spark.near >= 0 ? 0.6 + 0.4 * spark.scale : 1
-            pieces[k] = TreePiece(a: SIMD4(spark.position, spark.velocity), b: SIMD4(spark.color, spark.brightness * dim),
-                                  c: SIMD4(spark.size, spark.flash ? 1 : 0, spark.near, 5))
-        }
-        var uniforms = uniforms
-        encoder.setRenderPipelineState(sparkPipeline)
-        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<TreeUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<TreeUniforms>.stride, index: 1)
-        if let air { encoder.setFragmentTexture(air, index: 0) }
-        var hiding = Array(covers.prefix(32))
-        var count = UInt32(hiding.count)
-        if hiding.isEmpty { hiding = [SIMD4(repeating: 0)] }
-        encoder.setFragmentBytes(&hiding, length: MemoryLayout<SIMD4<Float>>.stride * hiding.count, index: 2)
-        encoder.setFragmentBytes(&count, length: MemoryLayout<UInt32>.stride, index: 3)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: sparks.count)
     }
 
     private func align(_ offset: Int) -> Int {

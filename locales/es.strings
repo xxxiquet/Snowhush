@@ -95,3 +95,7 @@
 "fight.hint" = "⌘+clic en el fondo para lanzar una bola de nieve";
 "fight.hint.ctrl" = "Ctrl+clic en el fondo para lanzar una bola de nieve";
 "fight.hint.snowman" = "Haz clic en un muñeco de nieve para lanzarle una bola de nieve";
+"shovel" = "Pala de nieve";
+"weather.off" = "Sin precipitación";
+"dock.tree" = "Árbol de Navidad";
+"dock.players" = "Personajes de invierno";

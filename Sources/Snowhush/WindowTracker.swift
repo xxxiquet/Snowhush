@@ -88,6 +88,15 @@ final class WindowTracker {
     private var dockStays = false
     /// Whether the last look found the Dock's shelf out on this display.
     private var dockWasOut = false
+    private(set) var dockFrame: CGRect?
+
+    static var dockRetracting: Bool { !Dock.autoHides && Dock.reserved?.height == 0 }
+
+    static func dockDisplay() -> CGDirectDisplayID {
+        guard let rect = Dock.reserved else { return CGMainDisplayID() }
+        let point = CGPoint(x: rect.midX, y: rect.maxY - 1)
+        return NSScreen.screens.compactMap(\.displayID).first { CGDisplayBounds($0).contains(point) } ?? CGMainDisplayID()
+    }
     /// The Dock's window while a full-screen app keeps the Dock away.
     private var sinkingDock: CGWindowID?
     /// A full-screen app shows on this display, from the moment its Space starts sliding in.
@@ -152,6 +161,7 @@ final class WindowTracker {
     /// Every app window on the screen at the last poll, in overlay coordinates, those filling it or too tall to
     /// carry snow too.
     private(set) var covers: [CGRect] = []
+    private(set) var playEdges: [PlayEdge] = []
     /// Windows carrying snow here at the last poll that have moved on to another display since.
     private var handed: [CGWindowID: CGDirectDisplayID] = [:]
     private var cards: [CGWindowID: (bounds: CGRect, card: Bool)] = [:]
@@ -178,7 +188,12 @@ final class WindowTracker {
         guard minimizing || bannerMoving || now < slidingUntil || interval >= (closely ? 1.0 / 62 : 0.2) || dockTurnedToHide || (Self.slideMayStart && watchedMoved()) else { return nil }
         lastQuery = now
         let before = windowFrames
-        let surfaces = query(now: now)
+        var surfaces = query(now: now)
+        // Keep the shelf in the simulation when a full-screen Space hides the desktop.
+        if fullScreenInView, collects.contains(.dock), let shelf = previous.first(where: \.isDock),
+           !surfaces.contains(where: \.isDock), Self.dockDisplay() == display {
+            surfaces.append(shelf)
+        }
         watched = windowFrames.max { $0.value.width * $0.value.height < $1.value.width * $1.value.height }.map { ($0.key, $0.value) }
         let shift = slideShift(from: before, to: windowFrames)
         if shift != nil {
@@ -300,7 +315,8 @@ final class WindowTracker {
             else { return false }
             return bounds.contains(point)
         }
-        guard let front, let id = front.id, previous.contains(where: { $0.id == id }), let bounds = front.bounds else { return nil }
+        guard let front, let id = front.id, let bounds = front.bounds,
+              previous.contains(where: { $0.id == id }) || playEdges.contains(where: { $0.id == id }) else { return nil }
         let dx = point.x - bounds.minX
         let dy = point.y - bounds.minY
         return (9...33).contains(dy) && abs(dx - dy - 23) <= 7 ? id : nil
@@ -337,6 +353,12 @@ final class WindowTracker {
 
     /// Input a Space can start sliding on without a click or a window shortcut's modifier: a trackpad touch or swipe, a
     /// mouse's scroll or move, another modifier. Without any for a moment, the watched window isn't looked at between polls.
+    private static let trackpadInputs = [29, 31].compactMap(CGEventType.init(rawValue:))
+
+    static var recentTrackpadGesture: Bool {
+        trackpadInputs.contains { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < 0.3 }
+    }
+
     private static let slideInputs: [CGEventType] = [29, 30, 31].compactMap(CGEventType.init(rawValue:)) + [.scrollWheel, .mouseMoved, .flagsChanged]
 
     private static var slideMayStart: Bool {
@@ -410,6 +432,32 @@ final class WindowTracker {
         return CGPoint(x: location.x, y: primaryHeight - location.y)
     }
 
+    static func bottomRoom(_ room: CGRect, on bounds: CGRect, singleDisplayInset: CGFloat?) -> CGRect? {
+        guard room.height > 7, room.width > room.height else { return nil }
+        if abs(room.maxY - bounds.maxY) < 2, room.midX >= bounds.minX, room.midX < bounds.maxX,
+           room.width <= bounds.width { return room }
+        // During a resolution change SkyLight can still report coordinates for the old
+        // display mode. Only recenter when a single screen confirms the same bottom inset.
+        guard let inset = singleDisplayInset, abs(inset - room.height) < 2 else { return nil }
+        let width = min(room.width, bounds.width)
+        return CGRect(x: bounds.midX - width / 2, y: bounds.maxY - inset, width: width, height: inset)
+    }
+
+    private func reservedShelf() -> WindowSurface? {
+        guard !Dock.autoHides, let reserved = Dock.reserved else { return nil }
+        let screens = NSScreen.screens
+        let inset = screens.count == 1 ? screens[0].visibleFrame.minY - screens[0].frame.minY : nil
+        guard let room = Self.bottomRoom(reserved, on: screen, singleDisplayInset: inset) else { return nil }
+        Dock.keep(room.height)
+        let dock = Dock.shelf(in: room)
+        let frame = CGRect(x: dock.minX - screen.minX, y: screen.maxY - dock.maxY,
+                           width: dock.width, height: dock.height)
+        let id = previous.first(where: \.isDock)?.id ?? CGWindowID.max - 4
+        return WindowSurface(id: id, frame: frame, blockers: [], cover: [],
+                             cornerRadius: Dock.cornerRadius(height: frame.height),
+                             cornerExponent: 2.5, isDock: true, sweeps: false)
+    }
+
     /// The Dock's shelf while it is out, nil while it is away or leaving. `window` is the Dock's window.
     private func dockShelf(now: CFTimeInterval, window: CGRect) -> CGRect? {
         dockStays = false
@@ -445,9 +493,21 @@ final class WindowTracker {
         return shelf.offsetBy(dx: 0, dy: (screen.maxY - shelf.minY) * (1 - rise))
     }
 
-    /// How much of this display a full-screen app's Space covers, read from the window list alone, without a poll.
+    /// Incoming window coverage, or the departing desktop's displacement while the
+    /// incoming app is still absent from the Window Server's on-screen list.
     func readFullScreenShare(now: CFTimeInterval) -> CGFloat {
-        fullScreenApps(in: Self.windowList(now: now)).share
+        let list = Self.windowList(now: now)
+        let actual = fullScreenApps(in: list).share
+        guard actual == 0, NSEvent.pressedMouseButtons == 0, let display, let watched,
+              let listed = list.first(where: { $0.id == watched.id })?.bounds,
+              let resting = SkyLight.bounds(of: watched.id),
+              let current = Spaces.current(on: display),
+              Spaces.of(watched.id)?.contains(current) == true else { return actual }
+        let offset = listed.minX - resting.minX
+        guard listed.size == resting.size, abs(listed.minY - resting.minY) < 1,
+              abs(offset) > 2, Self.slideMayStart,
+              Spaces.fullScreenNeighbor(on: display, next: offset < 0) else { return actual }
+        return min(1, abs(offset) / max(screen.width, 1))
     }
 
     /// Whether Mission Control or App Exposé shows on this display.
@@ -475,7 +535,8 @@ final class WindowTracker {
             guard entry.layer == 0, let id = entry.id, let bounds = entry.bounds, fillsScreen(bounds) else { return nil }
             return (id, bounds)
         }
-        guard !candidates.isEmpty, let fullScreen = Spaces.fullScreen(), !fullScreen.isEmpty else { return (0, false) }
+        let fullScreen = display.flatMap { Spaces.fullScreen(on: $0)?.spaces } ?? Spaces.fullScreen() ?? []
+        guard !candidates.isEmpty, !fullScreen.isEmpty else { return (0, false) }
         let band = CGRect(x: screen.minX, y: screen.maxY - Dock.height, width: screen.width, height: Dock.height)
         var share: CGFloat = 0
         var hidesDock = false
@@ -534,6 +595,8 @@ final class WindowTracker {
 
         var blockers: [CGRect] = []
         var surfaces: [WindowSurface] = []
+        var paths: [PlayEdge] = []
+        dockFrame = nil
         var dockOut = false
         var dockListed = false
         // Notification banners are in front of every window.
@@ -564,6 +627,7 @@ final class WindowTracker {
             alphas = fresh
             panelsShownAt = panels
             covers = exposing ? [] : windows
+            if !fullScreenInView && !exposing { playEdges = paths }
             windowFrames = frames
             cards = checked
         }
@@ -595,6 +659,8 @@ final class WindowTracker {
                 guard let dock = dockShelf(now: now, window: bounds) else { continue }
                 bounds = dock
                 dockOut = true
+                dockFrame = CGRect(x: dock.minX - screen.minX, y: screen.maxY - dock.maxY,
+                                   width: dock.width, height: dock.height)
             }
             // A widget's window leaves room around it for its shadow.
             if layer < 0 { bounds = bounds.insetBy(dx: 8, dy: 8) }
@@ -648,7 +714,8 @@ final class WindowTracker {
             if layer == 0 && !fading && id != 0 { frames[id] = frame }
             let coverOnly = coverOnlyOwners.contains(owner) && !shelf
             let kind: Surfaces = shelf ? .dock : layer < 0 ? .widgets : .windows
-            if collects.contains(kind), roomAbove && onScreen && !fills && !coverOnly && !fading && bounds.width >= 80 && bounds.height >= 40, id != 0,
+            let playable = layer == 0 && !shelf && frame.maxY + 36 <= screen.height
+            if (collects.contains(kind) || playable), roomAbove && onScreen && !fills && !coverOnly && !fading && bounds.width >= 80 && bounds.height >= 40, id != 0,
                shelf || !isCard(id, bounds, into: &checked) {
                 // Search bars like Spotlight are capsules: low and wide, with fully rounded ends.
                 let capsule = !shelf && (owner.lowercased().contains("spotlight") || (bounds.height <= 90 && bounds.width >= bounds.height * 3))
@@ -658,8 +725,8 @@ final class WindowTracker {
                 let radius = min(corner, bounds.width / 2, bounds.height / 2)
                 let region = CGRect(x: frame.minX, y: frame.maxY - radius, width: frame.width, height: 40 + radius)
                 if layer > 0 && !shelf { panels[id] = panelsShownAt[id] ?? now }
-                surfaces.append(WindowSurface(
-                    id: id,
+                let surface = WindowSurface(
+                    id: shelf ? (previous.first(where: \.isDock)?.id ?? id) : id,
                     frame: frame,
                     blockers: blockers.filter { $0.intersects(region) },
                     cover: blockers.filter { $0.intersects(frame) },
@@ -667,9 +734,24 @@ final class WindowTracker {
                     cornerExponent: capsule ? 2 : 2.5,
                     isDock: shelf,
                     sweeps: false
-                ))
+                )
+                if collects.contains(kind) { surfaces.append(surface) }
+                if playable { paths += PlayEdge.exposed(surface, width: screen.width) }
             }
             blockers.append(frame)
+        }
+        // A persistent bottom Dock can be missing from the list, especially when starting
+        // inside a full-screen Space. Preserve its snow, but never draw players in midair.
+        if !dockOut, !exposing, let shelf = reservedShelf() {
+            if !fullScreenInView {
+                dockFrame = shelf.frame
+                dockOut = true
+                dockStays = true
+                dockListed = true
+            }
+            if collects.contains(.dock), !fullScreenInView || !previous.contains(where: \.isDock) {
+                surfaces.insert(shelf, at: 0)
+            }
         }
         if !dockOut { dockShownAt = nil }
         if !dockListed {
@@ -1166,6 +1248,16 @@ enum Spaces {
         let spaces = (entry["Spaces"] as? [[String: Any]] ?? []).filter { ($0["type"] as? NSNumber)?.intValue == 4 }.compactMap(id)
         let current = entry["Current Space"] as? [String: Any]
         return (Set(spaces), (current?["type"] as? NSNumber)?.intValue == 4)
+    }
+
+    /// Whether a swipe in this direction from the current desktop leads to a full-screen Space.
+    static func fullScreenNeighbor(on display: CGDirectDisplayID, next: Bool) -> Bool {
+        guard let entry = entry(on: display), let current = entry["Current Space"] as? [String: Any],
+              (current["type"] as? NSNumber)?.intValue == 0, let currentID = id(current),
+              let spaces = entry["Spaces"] as? [[String: Any]],
+              let index = spaces.firstIndex(where: { id($0) == currentID }) else { return false }
+        let neighbor = index + (next ? 1 : -1)
+        return spaces.indices.contains(neighbor) && (spaces[neighbor]["type"] as? NSNumber)?.intValue == 4
     }
 
     static func of(_ window: CGWindowID) -> Set<UInt64>? {
